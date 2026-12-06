@@ -1,0 +1,16 @@
+# 蜘蛛丝社区版 —— Python 依赖清单
+# Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · 指纹 SSCM-9F3A-C4E8-7B21
+# 安装：pip install -r requirements.txt
+# 打包额外需要：pip install pyinstaller
+
+PySide6>=6.6               # Qt 界面层（圆角/即时换主题）
+playwright>=1.40           # 浏览器自动化引擎（登录/发布全靠它）
+pywin32>=306               # Windows 剪贴板（图片复制/CF_HTML富文本）
+Pillow>=10.0               # 图片处理（压缩/格式转换）
+psutil>=5.9               # 进程管理（残留浏览器清理）
+mammoth>=1.6              # Word(.docx) → HTML 转换（富文本导入用）
+python-docx>=1.1           # 自测中生成测试用 docx 文件
+markdown>=3.5              # Markdown → HTML 转换（富文本导入用）
+
+# ── 可选：反检测内核（不装也能正常用，自动回退官方 playwright）──
+# patchright>=1.50         # Playwright 反检测分支；启用方法见 config.py 注释

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 打包产物（PyInstaller）
+build/
+dist/
+*.spec
+release/
+
+# 运行期用户数据（自测/开发时可能落在仓库里的临时产物）
+*.log
+*.jsonl
+browser-profile/
+compressed/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

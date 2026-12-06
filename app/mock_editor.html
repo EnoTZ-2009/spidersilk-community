@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- 蜘蛛丝社区版 · Copyright 2026 EnoTZ-2009 · GPL-3.0 · 版权溯源指纹 SSCM-9F3A-C4E8-7B21 -->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>模拟发布测试页</title>
+</head>
+<body style="font-family:'Microsoft YaHei';padding:30px;background:#f5f6fa">
+  <h2>模拟平台发布页”（自动化引擎自测用）</h2>
+  <p><textarea id="title" placeholder="请输入标题（最大字数72）" style="width:520px;height:34px;font-size:16px"></textarea></p>
+  <p><div id="editor" contenteditable="true" style="width:520px;height:200px;border:2px solid #999;background:#fff;padding:8px">请输入正文</div></p>
+  <p>
+    <button id="imgbtn" onclick="document.getElementById('hiddenfile').click()">图片</button>
+    <input type="file" id="hiddenfile" multiple accept="image/*" style="display:none"
+           onchange="document.getElementById('filecount').textContent=String(this.files.length)">
+    <span>已选文件数：<b id="filecount">0</b></span>
+  </p>
+  <button id="pub" onclick="window.__PUBLISHED=true;document.getElementById('state').textContent='已点击发布'">发布</button>
+  <span id="state" style="color:green;font-weight:bold"></span>
+  <script>
+    window.__PUBLISHED=false;
+    window.__PASTED_HTML='';
+    window.__PASTED_PLAIN='';
+    document.getElementById('editor').addEventListener('paste', function(){
+      setTimeout(function(){
+        var ed = document.getElementById('editor');
+        window.__PASTED_HTML = ed.innerHTML;
+        window.__PASTED_PLAIN = ed.innerText;
+      }, 400);
+    });
+  </script>
+</body>
+</html>
