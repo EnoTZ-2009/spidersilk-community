@@ -24,8 +24,9 @@
 - **标题字数红线**：按已勾选平台实时显示最严上限，超限红字 + ✂ 一键截取
 - **多段视频合集连载**：多个视频自动归入同名合集，标题自动「第N集」编号
 - **发布历史 / 草稿记忆 / 素材库 / 日历**：一次看全哪天发了几篇、各平台成败
-- **亮暗双主题**：QSS 即时切换，自动记住偏好
+- **亮暗双主题**：黑白极简配色，QSS 即时切换，自动记住偏好；顶栏按钮悬停/按下有颜色渐变
 - **本地运行**：数据全部保存在本机（`%LOCALAPPDATA%\SpiderSilk`），不上传任何内容
+- **自动检查更新**：每天首次启动静默问一次 GitHub 有没有新正式版，有新版才提示并给发布页链接；开关可在「⚙ 设置」里关掉，关掉后完全不联网，绝不自动下载或替换文件
 
 ## 🚀 快速开始
 
@@ -107,10 +108,11 @@ python app/main.py
 spidersilk-community/
 ├── app/
 │   ├── main.py            # 入口（--selftest 跑自测）
+│   ├── config.py          # 全局常量（路径/版本/内核开关/版权署名）
 │   ├── main_qt.py         # Qt 主界面（平台卡/编辑器/发布按钮/日志）
 │   ├── engine.py          # 发布引擎（浏览器自动化，线程隔离）
 │   ├── platforms.py       # 6 平台注册表（选择器/标题上限都在这）
-│   ├── qtheme.py          # 亮暗双主题 QSS
+│   ├── qtheme.py          # 黑白极简双主题 QSS（含悬停/按下渐变）
 │   ├── qwin_extra.py      # 子窗口（预警/热点/日历/素材/体检/历史）
 │   ├── richtext.py        # 富文本引擎（CF_HTML/docx/Markdown）
 │   ├── clipboardimg.py    # 剪贴板图片
@@ -121,11 +123,16 @@ spidersilk-community/
 │   ├── sensitive.py       # 敏感词库
 │   ├── snippet.py         # 素材库
 │   ├── uistate.py         # 界面记忆（勾选/主题/几何）
+│   ├── updater.py         # 自动检查更新（只读 GitHub releases/latest）
 │   ├── diagnostics.py     # 诊断包导出（自动脱敏）
+│   ├── integrity.py       # 版权区自校验（版权头/指纹/署名）
 │   ├── selftest.py        # 自测（出问题先跑它）
-│   └── mock_editor.html   # 自测用模拟发布页
+│   ├── mock_editor.html   # 自测用模拟发布页
+│   ├── app.ico            # 应用图标
+│   └── requirements.txt   # 依赖清单
 ├── docs/screenshots/      # 双主题截图
 ├── LICENSE                # GPL-3.0
+├── .gitignore
 └── README.md
 ```
 

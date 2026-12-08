@@ -54,10 +54,21 @@ import snippet
 import sensitive
 from platforms import PLATFORMS, ORDER, title_limits_report
 import uistate
+import updater
 import qtheme as qth
 import qwin_extra
 
 APP = None            # 全局 QApplication（主题切换时用）
+
+
+class _UpdateBridge(QtCore.QObject):
+    """后台线程 → 主线程的桥：Qt 控件只能在主线程碰（见文件头线程安全铁律）"""
+
+    found = QtCore.Signal(object)
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.found.connect(win._on_update_found)
 
 
 # ══════════════════════════════════════════════════════════
@@ -72,7 +83,7 @@ class MainWindow(QtWidgets.QMainWindow):
         qth.set_theme(uist.get("theme", "light"), APP)   # 记忆的主题
 
         self.setWindowTitle(f"{config.APP_NAME} v{config.APP_VERSION}")
-        self.resize(1100, 880)
+        self.resize(1180, 920)
         self.setMinimumSize(980, 780)
 
         # ── 引擎消息队列（与 tkinter 版同名同义，复用 engine.py 回调签名）──
@@ -103,6 +114,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pub_anim_base = "发布中"    # 动画基础文案（发布中/自动重试中）
         self._pub_anim_prog = ""          # 动画尾部进度（"{cur}/{total} 平台"）
         self._banner_last_text = None     # 横幅去重：文案没变不重播淡入
+        self._banner_last_style = None    # 横幅去重：底色/字色没变不重刷 QSS
         self._dot_blink_on = True         # 失效红点呼吸相位（每900ms翻转）
         self._banner_fade = None          # 横幅透明度效果（_build_banner 里建）
         self._banner_anim = None          # 横幅淡入动画（同上）
@@ -116,16 +128,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_header(root_layout)
         self._build_banner(root_layout)
-        self._build_body(root_layout)
-        self._build_bottom(root_layout)
-        root_layout.addStretch(1)
-        self._build_log(root_layout)
+        # v1.1：主体 / 发布栏 / 日志三段用可拖拽分隔条（尺寸自动记忆），
+        # 窗口矮时拖一下就能把编辑区让出来，不再靠压扁输入框
+        self.main_split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.main_split.setChildrenCollapsible(False)
+        self.main_split.setHandleWidth(10)
+        root_layout.addWidget(self.main_split, 1)
+        self._build_body(self.main_split)
+        self._build_bottom(self.main_split)
+        self._build_log(self.main_split)
+        self.main_split.setStretchFactor(0, 1)
+        self.main_split.setStretchFactor(1, 0)
+        self.main_split.setStretchFactor(2, 0)
+        self.main_split.setSizes([900, 170, 120])   # 首次启动：编辑区优先
 
         self._restore_ui_state()
         self._start_engine()
         self._bind_shortcuts()
         self._load_draft_on_start()
         self._schedule_periodic_check()
+        # v1.2：每天首次启动静默查一次新版（冒烟模式下不联网：自动化管线不能被弹窗卡住）
+        if not os.environ.get("MEDIAHUB_SMOKE"):
+            QtCore.QTimer.singleShot(2000, self._maybe_check_update)
 
         # 轮询引擎消息（QTimer 版 after）
         self._poll_timer = QtCore.QTimer(self)
@@ -164,7 +188,7 @@ class MainWindow(QtWidgets.QMainWindow):
         st = uistate.load()
         g = st.get("geometry") or ""
         try:
-            if g and "x" in g:
+            if g:
                 self.restoreGeometry(QtGui.QByteArray(
                     bytes.fromhex(g)))
         except Exception:
@@ -173,6 +197,18 @@ class MainWindow(QtWidgets.QMainWindow):
         for k, v in plats.items():
             if k in self.check_vars:
                 self.check_vars[k].setChecked(bool(v))
+        # v1.1：分隔条尺寸 + 日志折叠状态（ui_state.json 被改坏也不能拖垮启动）
+        try:
+            sv = st.get("split_v") or []
+            if len(sv) == 3 and sum(int(x) for x in sv) > 0:
+                self.main_split.setSizes([int(x) for x in sv])
+            sh = st.get("split_h") or []
+            if len(sh) == 2 and sum(int(x) for x in sh) > 0:
+                self.h_split.setSizes([int(x) for x in sh])
+            self._log_pane_h = int(st.get("log_pane_h") or self._log_pane_h)
+            self._apply_log_collapsed(bool(st.get("log_collapsed")))
+        except Exception:
+            self._apply_log_collapsed(False)
         self._refresh_summary()      # v2.5：恢复勾选后立即刷新统计行
 
     def _save_ui_state(self):
@@ -183,6 +219,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 "platforms": {k: cb.isChecked()
                               for k, cb in self.check_vars.items()},
                 "theme": qth.current(),
+                "split_v": [int(x) for x in self.main_split.sizes()],
+                "split_h": [int(x) for x in self.h_split.sizes()],
+                "log_collapsed": bool(self._log_collapsed),
+                "log_pane_h": int(self._log_pane_h),
             })
         except Exception:
             pass
@@ -262,11 +302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addStretch(1)
 
         def _hb(text, hint, cmd):
-            b = QtWidgets.QPushButton(text)
-            b.setObjectName("TopBarBtn")
-            b.setToolTip(hint)
-            b.setCursor(QtCore.Qt.PointingHandCursor)
-            b.clicked.connect(cmd)
+            b = qth.topbar_button(bar, text, tip=hint, onclick=cmd)
             lay.addWidget(b)
             return b
 
@@ -276,13 +312,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.open_hotspot)
         _hb("📅 发布日历", "月历视图：哪天发了几篇、各平台成功率",
             self.open_calendar)
+        _hb("⚙ 设置", "自动检查更新开关（关闭后完全不联网）",
+            self.open_settings)
         self.theme_btn = _hb("☀️" if qth.current() == "dark" else "🌙",
                              "切换亮色/暗色主题（即时生效，自动记住偏好）",
                              self.on_toggle_theme)
         parent_layout.addWidget(bar)
 
     def _build_banner(self, parent_layout):
-        """预警横幅：体检结果状态行 + 重新体检按钮"""
+        """预警横幅：体检结果状态行 + 重新体检按钮
+        v1.1：外层套一个带左右留白的容器，横幅变圆角卡片条（不再顶天立地）"""
         self.banner = QtWidgets.QFrame()
         self.banner.setObjectName("Banner")
         self.banner.setFixedHeight(40)
@@ -296,7 +335,11 @@ class MainWindow(QtWidgets.QMainWindow):
                          tip="静默检查全部平台登录状态（不开浏览器窗口）",
                          onclick=self.on_check_all)
         lay.addWidget(btn)
-        parent_layout.addWidget(self.banner)
+        wrap = QtWidgets.QWidget()
+        wl = QtWidgets.QVBoxLayout(wrap)
+        wl.setContentsMargins(16, 12, 16, 0)
+        wl.addWidget(self.banner)
+        parent_layout.addWidget(wrap)
         # v2.5：横幅淡入动效（文案变化时 0.35→1.0 溶入；同一个 widget 只能
         # 挂一个 QGraphicsEffect，所以横幅不挂投影、只挂这一处透明度）
         self._banner_fade = QtWidgets.QGraphicsOpacityEffect(self.banner)
@@ -352,9 +395,14 @@ class MainWindow(QtWidgets.QMainWindow):
         （_poll_queues 每 200ms 都会调本函数——去重避免动画闪个不停）"""
         changed = self._banner_last_text != text
         self._banner_last_text = text
-        self.banner.setStyleSheet(
-            f"#Banner {{ background: {bg}; }}"
-            f"#Banner QLabel {{ color: {fg}; }}")
+        if changed:
+            self.banner_label.setText(text)
+        style = (bg, fg)
+        if self._banner_last_style != style:      # 颜色没变就不重刷样式
+            self._banner_last_style = style
+            self.banner.setStyleSheet(
+                f"#Banner {{ background: {bg}; }}"
+                f"#Banner QLabel {{ color: {fg}; }}")
         if changed and self._banner_anim is not None:
             try:
                 self._banner_anim.stop()
@@ -406,18 +454,22 @@ class MainWindow(QtWidgets.QMainWindow):
                     "font-weight: bold;")
 
     def _build_body(self, parent_layout):
-        """主体：左平台滚动区 + 右内容编辑区"""
+        """主体：左平台滚动区 + 右内容编辑区（横向分隔条，宽度可拖拽并记忆）"""
         body = QtWidgets.QWidget()
-        lay = QtWidgets.QHBoxLayout(body)
+        lay = QtWidgets.QVBoxLayout(body)
         lay.setContentsMargins(16, 12, 16, 10)
-        lay.setSpacing(12)
+        lay.setSpacing(0)
         parent_layout.addWidget(body)
-        lay.setStretch(1, 1)
+        self.h_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.h_split.setChildrenCollapsible(False)
+        self.h_split.setHandleWidth(10)
+        lay.addWidget(self.h_split)
 
         # ── 左：平台卡片（每卡 2 行紧凑布局，可滚动）──
         left_wrap = QtWidgets.QScrollArea()
         left_wrap.setWidgetResizable(True)
-        left_wrap.setFixedWidth(262)
+        left_wrap.setMinimumWidth(210)
+        left_wrap.setMaximumWidth(460)
         left_wrap.setFrameShape(QtWidgets.QFrame.NoFrame)
         left_inner = QtWidgets.QWidget()
         left_wrap.setWidget(left_inner)
@@ -491,16 +543,23 @@ class MainWindow(QtWidgets.QMainWindow):
         hint.setObjectName("Hint")
         v.addWidget(hint)
         v.addStretch(1)
-        lay.addWidget(left_wrap)
+        self.h_split.addWidget(left_wrap)
 
-        # ── 右：内容编辑区（v2.5：轻投影提升立体感） ──
+        # ── 右：内容编辑区（v1.1：外层套滚动区，窗口矮时不再压扁分组框） ──
         right = QtWidgets.QFrame()
         right.setObjectName("Card")
-        qth.shadow(right)
         rl = QtWidgets.QVBoxLayout(right)
-        rl.setContentsMargins(14, 12, 14, 12)
-        rl.setSpacing(8)
-        lay.addWidget(right, 1)
+        rl.setContentsMargins(14, 8, 14, 8)
+        rl.setSpacing(6)
+        right_scroll = QtWidgets.QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        right_scroll.setWidget(right)
+        self.h_split.addWidget(right_scroll)
+        self.h_split.setStretchFactor(0, 0)
+        self.h_split.setStretchFactor(1, 1)
+        self.h_split.setSizes([262, 900])
 
         sec = QtWidgets.QLabel("② 填写内容（所有平台共用）")
         sec.setObjectName("SectionTitle")
@@ -535,7 +594,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.addLayout(brow)
         self.body_edit = QtWidgets.QPlainTextEdit()
         self.body_edit.setFont(QtGui.QFont(qth.FAMILY, 11))
-        self.body_edit.setMinimumHeight(120)
+        self.body_edit.setMinimumHeight(220)
         self.body_edit.textChanged.connect(self._update_counts)
         rl.addWidget(self.body_edit, 1)
 
@@ -546,8 +605,8 @@ class MainWindow(QtWidgets.QMainWindow):
         img_grp = QtWidgets.QGroupBox(" 📷 图片（按顺序，可多选） ")
         ig = QtWidgets.QVBoxLayout(img_grp)
         self.img_list = QtWidgets.QListWidget()
-        self.img_list.setFixedHeight(96)
-        ig.addWidget(self.img_list)
+        self.img_list.setMinimumHeight(150)
+        ig.addWidget(self.img_list, 1)
         ibtns = QtWidgets.QHBoxLayout()
         add_img = qth.button(img_grp, "＋ 添加图片", kind="soft",
                               tip="选择图片（自动按此顺序发布）；\n超过8MB会自动压缩",
@@ -563,8 +622,8 @@ class MainWindow(QtWidgets.QMainWindow):
         vid_grp = QtWidgets.QGroupBox(" 🎬 视频（可多选：多段=合集连载） ")
         vg = QtWidgets.QVBoxLayout(vid_grp)
         self.video_list = QtWidgets.QListWidget()
-        self.video_list.setFixedHeight(96)
-        vg.addWidget(self.video_list)
+        self.video_list.setMinimumHeight(150)
+        vg.addWidget(self.video_list, 1)
         vbtns = QtWidgets.QHBoxLayout()
         add_vid = qth.button(vid_grp, "＋ 添加视频", kind="soft",
                              tip="选择视频文件，可多选：多个视频将作为合集分段，\n逐段发布并自动归入同名合集",
@@ -603,7 +662,7 @@ class MainWindow(QtWidgets.QMainWindow):
         cvrow.addWidget(QtWidgets.QLabel("(各平台统一)"))
         vg.addLayout(cvrow)
         media.addWidget(vid_grp, 1)
-        rl.addLayout(media)
+        rl.addLayout(media, 1)
 
         # ── 正文格式（纯文本/富文本）──
         fmt_grp = QtWidgets.QGroupBox(" 正文格式（跨平台排版保留） ")
@@ -678,7 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.setObjectName("Card")
         qth.shadow(bar)                     # v2.5：轻投影立体感
         bl = QtWidgets.QHBoxLayout(bar)
-        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setContentsMargins(12, 6, 12, 6)
         bl.setSpacing(16)
 
         left = QtWidgets.QWidget()
@@ -715,7 +774,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rl = QtWidgets.QVBoxLayout(right)
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(6)
-        self.pub_btn = qth.button(None, "🚀 一键发布", "primary",
+        self.pub_btn = qth.button(None, "🚀 一键发布", "primary_lg",
                                   "把内容发布到左侧勾选的平台\n· 半自动：自动填好后由你点发布（推荐）\n· 全自动：连发布按钮也自动点",
                                   qth.F_BIG, None, self.on_publish)
         self.pub_btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
@@ -733,32 +792,72 @@ class MainWindow(QtWidgets.QMainWindow):
         parent_layout.addWidget(bar)
 
     def _build_log(self, parent_layout):
-        """日志区：复制日志 / 一键导出诊断包 + 等宽日志框"""
+        """日志区：复制日志 / 一键导出诊断包 / 收起展开 + 等宽日志框"""
         wrap = QtWidgets.QFrame()
         wrap.setObjectName("Card")
         qth.shadow(wrap)                    # v2.5：轻投影立体感
         wl = QtWidgets.QVBoxLayout(wrap)
-        wl.setContentsMargins(10, 6, 10, 10)
+        wl.setContentsMargins(10, 4, 10, 6)
         head = QtWidgets.QHBoxLayout()
         head.addWidget(QtWidgets.QLabel(
             "运行日志（如遇某平台页面打不开或改版，可复制此处反馈）"))
         head.addStretch(1)
+        self._log_collapsed = False
+        self._log_pane_h = 160          # 折叠前日志区高度（展开时还原）
+        self.log_toggle_btn = qth.button(
+            None, "▾ 收起", "ghost",
+            "收起/展开日志区（折叠状态与分隔条尺寸都会自动记住）",
+            None, None, self._toggle_log)
         copy_btn = qth.button(None, "📋 复制日志", "ghost",
                                "把日志全部复制到剪贴板，方便直接粘贴给别人",
                                None, None, self.on_copy_log)
         diag_btn = qth.button(None, "📦 一键导出诊断包", "soft",
                               "打包 运行日志+环境信息+自检结果 → zip\n（自动脱敏：授权码/邮箱/用户名已隐藏）\n发给开发者即可远程排查",
                               None, None, self.on_export_diag)
+        head.addWidget(self.log_toggle_btn)
         head.addWidget(copy_btn)
         head.addWidget(diag_btn)
         wl.addLayout(head)
         self.log_box = QtWidgets.QPlainTextEdit()
         self.log_box.setObjectName("LogBox")
         self.log_box.setReadOnly(True)
-        self.log_box.setFixedHeight(150)
+        self.log_box.setMinimumHeight(90)       # 随分隔条可拉高
         self.log_box.setMaximumBlockCount(2000)   # 防无限增长
-        wl.addWidget(self.log_box)
+        wl.addWidget(self.log_box, 1)
+        self.log_wrap = wrap
         parent_layout.addWidget(wrap)
+
+    _LOG_COLLAPSED_H = 46          # 折叠后日志卡只剩标题行的高度
+
+    def _apply_log_collapsed(self, collapsed: bool):
+        """折叠/展开日志框（只改界面，不写盘）。
+        折叠时把腾出来的高度直接让给编辑区，展开时按折叠前的高度还回去。"""
+        collapsed = bool(collapsed)
+        prev = self._log_collapsed
+        self._log_collapsed = collapsed
+        self.log_box.setVisible(not collapsed)
+        self.log_wrap.setMaximumHeight(
+            self._LOG_COLLAPSED_H if collapsed else 16777215)
+        self.log_toggle_btn.setText("▴ 展开" if collapsed else "▾ 收起")
+        if collapsed == prev:
+            return
+        sizes = self.main_split.sizes()
+        if len(sizes) != 3:
+            return
+        if collapsed:
+            if sizes[2] > self._LOG_COLLAPSED_H:
+                self._log_pane_h = sizes[2]
+            freed = max(0, sizes[2] - self._LOG_COLLAPSED_H)
+            self.main_split.setSizes([sizes[0] + freed, sizes[1],
+                                      self._LOG_COLLAPSED_H])
+        else:
+            want = max(self._LOG_COLLAPSED_H + 60, self._log_pane_h)
+            take = max(0, want - sizes[2])
+            self.main_split.setSizes([max(0, sizes[0] - take), sizes[1], want])
+
+    def _toggle_log(self):
+        self._apply_log_collapsed(not self._log_collapsed)
+        self._save_ui_state()
 
     # ──────────────────── 富文本导入 ────────────────────
 
@@ -835,6 +934,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rich_html = ""
         self.rich_source = ""
         self.rich_status.setText("富文本未导入")
+        self._touch()
         self.log("已清空富文本内容")
 
     def on_sensitive_check(self):
@@ -960,6 +1060,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 set(i.row() for i in self.img_list.selectedIndexes()),
                 reverse=True):
             self.img_list.takeItem(i)
+        self._touch()
 
     def on_add_videos(self):
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
@@ -985,6 +1086,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 set(i.row() for i in self.video_list.selectedIndexes()),
                 reverse=True):
             self.video_list.takeItem(i)
+        self._touch()
 
     def _move_video(self, d):
         """调整分段顺序（选中项上移/下移）"""
@@ -997,6 +1099,7 @@ class MainWindow(QtWidgets.QMainWindow):
             item = self.video_list.takeItem(i)
             self.video_list.insertItem(j, item)
             self.video_list.setCurrentRow(j)
+            self._touch()
 
     def on_pick_cover(self):
         fp, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -1338,8 +1441,7 @@ class MainWindow(QtWidgets.QMainWindow):
             while True:
                 payload = self.engine_alert_q.get_nowait()
                 self.last_alert = payload
-                if not payload.get("error"):
-                    self.last_alert["checked"] = True
+                self.last_alert["checked"] = True    # 体检已结束（失败也要出横幅）
                 if payload.get("recovered"):
                     self.log(f"✅ 检测到恢复登录：{'、'.join(payload['recovered'])}")
         except queue.Empty:
@@ -1409,16 +1511,23 @@ class MainWindow(QtWidgets.QMainWindow):
             lines.append("（同一热点标题只会提醒一次；本邮件由本机工具发送）")
             s = mailer.load_settings()
             subject = "【热点雷达】订阅关键词命中：" + "、".join(fresh.keys())[:40]
-            try:
-                mailer._send(s, subject, "\n".join(lines))
-                self.log("📧 热点命中提醒邮件已发送：" + "、".join(fresh.keys()))
-                for titles in fresh.values():
-                    sent.extend(titles)
-                sent = sent[-500:]
-                with open(sent_path, "w", encoding="utf-8") as fp:
-                    _json.dump(sent, fp, ensure_ascii=False)
-            except Exception as e:
-                self.log(f"✗ 热点提醒邮件发送失败：{type(e).__name__}")
+            body = "\n".join(lines)
+            sent_now = [t for titles in fresh.values() for t in titles]
+
+            def _send_bg():
+                # SMTP 超时 20s，绝不能占着主线程（界面会卡死）
+                try:
+                    mailer._send(s, subject, body)
+                    self.engine_log_q.put(
+                        "📧 热点命中提醒邮件已发送：" + "、".join(fresh.keys()))
+                    with open(sent_path, "w", encoding="utf-8") as fp:
+                        _json.dump((sent + sent_now)[-500:], fp,
+                                   ensure_ascii=False)
+                except Exception as e:
+                    self.engine_log_q.put(
+                        f"✗ 热点提醒邮件发送失败：{type(e).__name__}")
+
+            threading.Thread(target=_send_bg, daemon=True).start()
         except Exception:
             pass
 
@@ -1451,6 +1560,31 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_alert_settings(self):
         qwin_extra.AlertSettingsDialog(self, self).exec()
+
+    # ──────────────────── 设置 / 自动检查更新（v1.2） ────────────────────
+
+    def open_settings(self):
+        qwin_extra.SettingsDialog(self, self).exec()
+
+    def _maybe_check_update(self):
+        """每天首次启动静默查一次新版；开关关闭或今天已查过 → 不发起任何请求"""
+        st = uistate.load()
+        today = datetime.date.today().isoformat()
+        if not updater.should_check(st, today):
+            return
+        st["update_checked_on"] = today
+        uistate.save(st)
+        self._upd_bridge = _UpdateBridge(self)
+        threading.Thread(target=self._update_worker, daemon=True).start()
+
+    def _update_worker(self):
+        info = updater.check()
+        if info:
+            self._upd_bridge.found.emit(info)
+
+    def _on_update_found(self, info):
+        self.log(f"🎉 发现新版本 {info['latest']}（当前 v{info['current']}）")
+        qwin_extra.UpdateDialog(self, info).exec()
 
     # ──────────────────── 日志/诊断 ────────────────────
 

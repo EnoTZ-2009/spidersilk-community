@@ -29,7 +29,7 @@ selftest.py —— 自动化自测（蜘蛛丝社区版）
   富文本引擎：CF_HTML剪贴板往返 / docx、md转换 / 图片提取
   无头浏览器启动 + 模拟发布页全链路（填标题/输正文/选文件/点发布）
   富文本真实粘贴 + 样式保留 / 剪贴板图片能力
-  平台注册表完整性（6平台） / Qt 主题 / 字数红线 / 引擎内核回退 / 版权区校验
+  平台注册表完整性（6平台） / Qt 主题 / 字数红线 / 引擎内核回退 / 自动检查更新（不联网） / 版权区校验
 
 【结果输出】
   同时打印到控制台 + 写入 %LOCALAPPDATA%\\SpiderSilk\\selftest.log
@@ -483,7 +483,7 @@ def test_qt_ui(tmpdir):
     return True
 
 
-def run_selftest() -> int:
+def _run_selftest_inner() -> int:
     _out(f"[自测] 开始时间：{datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
     _out("[自测] 基础模块导入…")
     try:
@@ -496,12 +496,13 @@ def run_selftest() -> int:
         import sensitive  # noqa: F401
         import hotspot    # noqa: F401
         import uistate    # noqa: F401
+        import updater    # noqa: F401
         import qtheme     # noqa: F401
         import integrity  # noqa: F401（版权区自校验模块）
     except Exception as e:
         _out(f"[自测][失败] 模块导入失败：{type(e).__name__}: {e}")
         return 1
-    _out("[自测] ✓ 全部11个模块导入正常")
+    _out("[自测] ✓ 全部12个模块导入正常")
 
     tmpdir = tempfile.mkdtemp(prefix="mediahub-selftest-")
     _out("[自测] 预警看门狗状态机…")
@@ -788,10 +789,18 @@ def run_selftest() -> int:
         _out(f"[自测][失败] 字数红线断言失败：{e}")
         return 1
 
+    _out("[自测] 自动检查更新（v1.2）…")
+    try:
+        test_updater()
+        _out("[自测] ✓ V前缀剥离 / 语义化比较 / 开关与每日一次 / 断网静默 全部通过")
+    except AssertionError as e:
+        _out(f"[自测][失败] 自动检查更新断言失败：{e}")
+        return 1
+
     _out("[自测] 版权区校验（防套作·反向宣示）…")
     try:
         test_integrity()
-        _out("[自测] ✓ 版权常量19处 / config署名 / 文件头版权行 全部一致")
+        _out("[自测] ✓ 版权常量20处 / config署名 / 文件头版权行 全部一致")
     except AssertionError as e:
         _out(f"[自测][失败] 版权区校验失败：{e}")
         return 1
@@ -810,9 +819,47 @@ def run_selftest() -> int:
 
 
 
+def test_updater():
+    """自动检查更新（纯逻辑，不联网）：
+    V 前缀剥离 / 语义化比较 / 开关与每日一次 / 断网静默。"""
+    import updater
+
+    # tag 带大写 V、APP_VERSION 不带：不剥前缀会永远误报"有新版"
+    assert updater.parse_version("V1.2.0") == (1, 2, 0)
+    assert updater.parse_version("v1.2") == (1, 2, 0)
+    assert updater.parse_version("1.2.0-beta") == (1, 2, 0)
+    assert updater.parse_version("") is None
+    assert updater.parse_version("abc") is None
+
+    assert updater.is_newer("V1.2.0", "1.1.0") is True
+    assert updater.is_newer("V1.1.0", "1.1.0") is False
+    assert updater.is_newer("V1.0.0", "1.1.0") is False
+    assert updater.is_newer("V1.10.0", "1.9.0") is True   # 数字比较，不是字符串比较
+    assert updater.is_newer("乱码", "1.1.0") is False
+
+    # 开关关闭 / 今天已查过 → 不该查（调用方据此完全不联网）
+    assert updater.should_check({}, "2026-12-07") is True
+    assert updater.should_check({"update_check": False}, "2026-12-07") is False
+    assert updater.should_check({"update_checked_on": "2026-12-07"},
+                                "2026-12-07") is False
+    assert updater.should_check({"update_checked_on": "2026-12-06"},
+                                "2026-12-07") is True
+
+    # 断网/超时必须静默：urlopen 换成必抛异常，check() 仍返回 None
+    orig = updater.urllib.request.urlopen
+    try:
+        def _boom(*_a, **_kw):
+            raise OSError("network down")
+        updater.urllib.request.urlopen = _boom
+        assert updater.check() is None
+    finally:
+        updater.urllib.request.urlopen = orig
+    return True
+
+
 def test_integrity():
     """版权区自校验（防套作·反向宣示）：正常仓库必须全部 PASS——
-    19 处模块常量 / config 四项署名 / 全部 .py 文件头版权行。
+    20 处模块常量 / config 四项署名 / 全部 .py 文件头版权行。
     删改任何一处 → 自测红，套作者要全清干净成本极高且极易遗漏。"""
     import integrity
     ok, issues = integrity.verify()
@@ -869,6 +916,52 @@ def test_engine_backend():
     finally:
         config.ENGINE_BACKEND = orig_backend
     return True
+
+
+# ── 自测会改模块级存储路径/主题；不还原的话，在界面里点「导出诊断包」跑完
+#    自检后，界面记忆、邮箱预警、素材、敏感词、热点订阅就全写进临时目录了 ──
+_PATH_ATTRS = (
+    ("watchdog", "STATE_PATH"),
+    ("mailer", "SETTINGS_PATH"),
+    ("snippet", "STORE_PATH"),
+    ("sensitive", "CUSTOM_PATH"),
+    ("hotspot", "KEYWORDS_PATH"),
+    ("uistate", "STATE_PATH"),
+)
+
+
+def _snapshot():
+    snap = {}
+    for mod_name, attr in _PATH_ATTRS:
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, attr):
+            snap[(mod_name, attr)] = getattr(mod, attr)
+    qth = sys.modules.get("qtheme")
+    if qth is not None:
+        snap[("qtheme", "__theme__")] = qth.current()
+    return snap
+
+
+def _restore(snap):
+    for (mod_name, attr), val in snap.items():
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        if attr == "__theme__":
+            try:
+                mod.set_theme(val)          # 不传 app：只重写模块变量，不碰控件
+            except Exception:
+                pass
+        else:
+            setattr(mod, attr, val)
+
+
+def run_selftest() -> int:
+    snap = _snapshot()
+    try:
+        return _run_selftest_inner()
+    finally:
+        _restore(snap)
 
 
 

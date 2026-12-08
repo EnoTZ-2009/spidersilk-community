@@ -18,7 +18,7 @@ integrity.py —— 版权关键区自校验（防套作·反向宣示）【社�
   · GPL 合规：本模块不限制任何人运行/修改程序，只多说了一段话。
 
 【校验层次】（源码 / EXE 双形态都有效）
-  ① 模块常量：19 个模块各带 __copyright__ 常量（含主指纹），
+  ① 模块常量：20 个模块各带 __copyright__ 常量（含主指纹），
      逐一比对期望值——批量改写的套作者极易漏掉一两处。
   ② config 署名：APP_AUTHOR / APP_HOMEPAGE / SPIDERSILK_FP。
   ③ 源码形态额外读文件头：每个 .py 头部 15 行内须有版权行与指纹行
@@ -35,7 +35,7 @@ import sys
 import config
 
 # ── 版权关键文本（期望值：所有模块常量必须与此完全一致）──
-# 套作者要过校验，就得把 19 处常量 + config + 文件头全部同步改干净；
+# 套作者要过校验，就得把 20 处常量 + config + 文件头全部同步改干净；
 # 漏任何一处 → verify() 失败 → 每次启动反向宣示原作者。
 CR_TEXT = "Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · SSCM-9F3A-C4E8-7B21"
 
@@ -43,7 +43,7 @@ CR_TEXT = "Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · SSCM-9F3A-C4E8-7B21"
 PROTECTED_MODULES = [
     "config", "platforms", "engine", "helpers", "main_qt", "qwin_extra",
     "qtheme", "richtext", "clipboardimg", "sensitive", "snippet",
-    "hotspot", "mailer", "watchdog", "uistate", "diagnostics",
+    "hotspot", "mailer", "watchdog", "uistate", "updater", "diagnostics",
     "main", "selftest", "integrity",
 ]
 

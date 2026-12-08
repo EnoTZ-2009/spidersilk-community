@@ -279,7 +279,8 @@ class HotspotWindow(QtWidgets.QDialog):
             "\n".join(self.keywords))
         if ok:
             kws = [k.strip() for k in text.split("\n") if k.strip()]
-            self.keywords = hotspot.save_keywords(kws)
+            hotspot.save_keywords(kws)
+            self.keywords = list(kws)
             self.log(f"📡 订阅关键词已保存：{len(kws)} 个")
             if self.data:
                 self.refresh_data(self.data)
@@ -290,7 +291,7 @@ class HotspotWindow(QtWidgets.QDialog):
         self.tabs.clear()
         self._trees = {}
         hits = {}
-        for source, items in (data or {}).items():
+        for source, items in ((data or {}).get("items") or {}).items():
             tree = QtWidgets.QTreeWidget()
             tree.setHeaderLabels(["标题", "热度"])
             tree.setRootIsDecorated(False)
@@ -473,7 +474,7 @@ class SnippetWindow(QtWidgets.QDialog):
                              self._add)
         top.addWidget(add_btn)
         edit_btn = qth.button(None, "✏️ 编辑", "ghost", None, None, None,
-                              lambda: self._edit(self._sel()))
+                              lambda: self._edit((self._sel() or {}).get("name")))
         top.addWidget(edit_btn)
         del_btn = qth.button(None, "－ 删除", "danger", None, None, None,
                              lambda: self._delete(self._sel()))
@@ -501,9 +502,9 @@ class SnippetWindow(QtWidgets.QDialog):
 
     def reload(self):
         self.list_widget.clear()
-        for it in snippet.list_all():
+        self._items = snippet.load()
+        for it in self._items:
             self.list_widget.addItem(it.get("name", ""))
-        self._items = snippet.list_all()
 
     def _sel(self):
         row = self.list_widget.currentRow()
@@ -570,7 +571,7 @@ class SnippetWindow(QtWidgets.QDialog):
         ret = QtWidgets.QMessageBox.question(
             self, "确认", f"删除素材「{it.get('name')}」？")
         if ret == QtWidgets.QMessageBox.Yes:
-            snippet.delete(it.get("id"))
+            snippet.remove(it.get("id"))
             self.log(f"素材已删除：{it.get('name')}")
             self.reload()
 
@@ -670,3 +671,92 @@ class HistoryWindow(QtWidgets.QDialog):
                     f"{(rec.get('title') or '')[:20]}\n  {plats}")
             out.append(base + "\n")
         txt.setPlainText("\n".join(out))
+
+
+# ══════════════════════════════════════════════════════════
+# 7. 设置弹窗 / 新版提示
+# ══════════════════════════════════════════════════════════
+
+class SettingsDialog(QtWidgets.QDialog):
+    """⚙ 设置：自动检查更新开关（记忆在 ui_state.json）"""
+
+    def __init__(self, parent, main_win):
+        super().__init__(parent)
+        self.main = main_win
+        self.setWindowTitle("设置")
+        self.resize(460, 220)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        title = QtWidgets.QLabel("⚙ 设置")
+        title.setStyleSheet("font-size: 13pt; font-weight: bold;")
+        lay.addWidget(title)
+
+        st = uistate.load()
+        self.upd_check = QtWidgets.QCheckBox("启动时自动检查更新（每天首次启动）")
+        self.upd_check.setChecked(bool(st.get("update_check", True)))
+        lay.addWidget(self.upd_check)
+
+        hint = QtWidgets.QLabel(
+            "开启后每天首次启动会静默向 GitHub 查询最新正式版，有新版才提示。\n"
+            "本程序不会自动下载或替换任何文件；关闭后完全不联网。")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        btns = QtWidgets.QHBoxLayout()
+        save_btn = qth.button(None, "保存", "primary", None, None, None,
+                              self._save)
+        btns.addStretch(1)
+        btns.addWidget(save_btn)
+        lay.addLayout(btns)
+        lay.addStretch(1)
+
+    def _save(self):
+        st = uistate.load()
+        st["update_check"] = bool(self.upd_check.isChecked())
+        uistate.save(st)
+        self.main.log("✓ 设置已保存（自动检查更新："
+                      + ("开启" if st["update_check"] else "关闭") + "）")
+        self.accept()
+
+
+class UpdateDialog(QtWidgets.QDialog):
+    """🎉 发现新版本：只提示 + 跳发布页，绝不自动下载或替换文件"""
+
+    def __init__(self, parent, info):
+        super().__init__(parent)
+        self.url = info.get("url") or ""
+        self.setWindowTitle("发现新版本")
+        self.resize(460, 210)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        title = QtWidgets.QLabel("🎉 发现新版本")
+        title.setStyleSheet("font-size: 13pt; font-weight: bold;")
+        lay.addWidget(title)
+        lay.addWidget(QtWidgets.QLabel(
+            f"当前版本：v{info.get('current')}\n"
+            f"最新版本：{info.get('latest')}"))
+
+        hint = QtWidgets.QLabel(
+            "本程序不会自动下载或替换任何文件，请到发布页手动下载。")
+        hint.setObjectName("Hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        btns = QtWidgets.QHBoxLayout()
+        later = qth.button(None, "稍后", "ghost", None, None, None, self.reject)
+        go = qth.button(None, "去发布页", "primary", None, None, None,
+                        self._open_releases)
+        btns.addStretch(1)
+        btns.addWidget(later)
+        btns.addWidget(go)
+        lay.addLayout(btns)
+        lay.addStretch(1)
+
+    def _open_releases(self):
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(self.url))
+        self.accept()

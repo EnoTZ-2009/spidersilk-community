@@ -521,6 +521,8 @@ class Engine:
     # ---------------- 任务：发布 ----------------
 
     def _do_publish(self, job):
+        # 先清空：提前 return（浏览器起不来/未勾平台）时不能让界面拿到上一轮结果
+        self._last_pub_results = None
         keys = [k for k in job["keys"] if k in PLATFORMS]
         content = job["content"]
         mode = job.get("mode", "semi")

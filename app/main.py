@@ -45,9 +45,9 @@ main.py —— 程序入口（启动就在这里）
     --icon app/app.ico app/main.py
 
 【打完包必做·手动瘦身（约 406MB → 239MB）】
-  1. 删 dist\蜘蛛丝社区版\_internal\patchright\（静态分析误收约 100MB）
-  2. 删 _internal\PySide6\ 下所有 "Qt6Quick/Qml/Pdf/3D/Graphs/Network/..."
-     等无关 DLL（保留 opengl32sw.dll）与 translations\ 文件夹
+  1. 删 dist\\蜘蛛丝社区版\\_internal\\patchright\\（静态分析误收约 100MB）
+  2. 删 _internal\\PySide6\\ 下所有 "Qt6Quick/Qml/Pdf/3D/Graphs/Network/..."
+     等无关 DLL（保留 opengl32sw.dll）与 translations\\ 文件夹
   3. 双验证（退出码均须为 0）：
      蜘蛛丝社区版.exe --selftest
      设环境变量 MEDIAHUB_SMOKE=12 后运行 蜘蛛丝社区版.exe（GUI 冒烟）

@@ -330,8 +330,8 @@ class Zhihu(Platform):
                         f.page.keyboard.press("Control+v")
                         f.page.wait_for_timeout(2800)
                         pasted += 1
-                else:
-                    f.log(f"  ✗ 图片读取失败：{img}")
+                    else:
+                        f.log(f"  ✗ 图片读取失败：{img}")
             if pasted:
                 f.log(f"  ✓ 已粘贴 {pasted}/{len(images)} 张图片到正文")
 
