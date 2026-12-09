@@ -742,6 +742,62 @@ def _run_selftest_inner() -> int:
 
         ctx.close()
 
+        # ---- 引擎自愈回归（v1.2.1）：关掉浏览器窗口 → 必须自动重开 ----
+        # 【回归意义】谁把 _ctx_alive 的真实探活（cookies 往返）改回旧的
+        # ctx.pages 假探活，这一项就会红——关掉的浏览器永远探不出死活。
+        # 独立临时 profile 不碰用户真实登录数据；杀进程模拟真实关窗；
+        # 本项会闪现两次可见浏览器窗口，属正常。
+        _out("[自测] 引擎自愈回归（关掉浏览器→必须自动重开）…")
+        try:
+            import psutil
+        except Exception:
+            psutil = None
+        if psutil is None:
+            _out("[自测] ℹ 缺少 psutil，跳过本项（不影响其余功能）")
+        else:
+            import shutil as _shutil
+            import time as _time
+            import engine as _engine_mod
+            _heal_dir = tempfile.mkdtemp(prefix="spidersilk-selftest-heal-")
+            _eng = _engine_mod.Engine()
+            _eng._pw = pw
+            try:
+                ctx1 = _eng._ensure_ctx(_heal_dir)
+                assert ctx1 is not None, "浏览器启动失败"
+                # 模拟用户点 X 关窗：杀掉该 profile 的浏览器进程
+                _killed = 0
+                for _proc in psutil.process_iter(["pid", "cmdline"]):
+                    try:
+                        _args = " ".join(a for a in (_proc.info.get("cmdline") or [])
+                                         if isinstance(a, str))
+                        if _heal_dir.lower() in _args.lower():
+                            _proc.kill()
+                            _killed += 1
+                    except Exception:
+                        continue
+                assert _killed > 0, "未能模拟关窗（找不到该 profile 的浏览器进程）"
+                _time.sleep(1.5)                       # 等连接断开收敛
+                # 核心断言：探活必须识别出已关闭（探活写法回退会在这里红）
+                assert not _eng._ctx_alive(ctx1), \
+                    "探活未识别出已关闭的浏览器（检查 _ctx_alive 是否还用真实往返）"
+                # 核心断言：再取上下文必须自动重开
+                ctx2 = _eng._ensure_ctx(_heal_dir)
+                assert ctx2 is not None and ctx2 is not ctx1, "关窗后未能自动重开浏览器"
+                assert _eng._ctx_alive(ctx2), "重开的浏览器探活失败"
+                # 新页能建能导航 = 登录/发布链路已恢复
+                _p2 = ctx2.new_page()
+                _p2.goto("about:blank")
+                _out("[自测] ✓ 关窗→探活识别→自动重开→新页恢复 全链路通过")
+            except Exception as _e:
+                _out(f"[自测][失败] 引擎自愈回归：{type(_e).__name__}: {_e}")
+                return 1
+            finally:
+                try:
+                    _eng._close_ctx()
+                except Exception:
+                    pass
+                _shutil.rmtree(_heal_dir, ignore_errors=True)
+
     _out("[自测] 平台注册表完整性…")
     from platforms import PLATFORMS, ORDER
     missing = [k for k in ORDER if k not in PLATFORMS]

@@ -285,20 +285,35 @@ class Engine:
                 last_err = e
         return None, last_err
 
+    @staticmethod
+    def _ctx_alive(ctx) -> bool:
+        """上下文真实探活（v1.2.1 新增）。
+        cookies() 与浏览器进程做一次真实往返，浏览器已关闭必然抛错。
+        旧写法「_ = ctx.pages」只是读本地列表，浏览器关了也不抛 →
+        永远探不出死活，用户手动关闭浏览器窗口后登录/体检/发布全部
+        连环 TargetClosedError 且引擎永不重建——本修复的根因点。"""
+        try:
+            ctx.cookies()
+            return True
+        except Exception:
+            return False
+
     def _ensure_ctx(self, acc_profile: str = None):
         """取得可见浏览器上下文（登录/发布用）；不存在则启动。
         v2.1：按 profile 目录从 _ctxs 池取（多账号各自一个浏览器）。
-        不传=主账号（兼容旧调用，并维持 self._ctx 指向主账号）。"""
+        不传=主账号（兼容旧调用，并维持 self._ctx 指向主账号）。
+        v1.2.1：探活改用 _ctx_alive（真实往返），浏览器被手动关闭后
+        能被探出并自动重开，不再连环 TargetClosedError。"""
         profile = acc_profile or config.PROFILE_DIR
         ctx = self._ctxs.get(profile)
         if ctx is not None:
-            try:
-                _ = ctx.pages                          # 探活
+            if self._ctx_alive(ctx):                       # 真实探活（v1.2.1）
                 if profile == config.PROFILE_DIR:
-                    self._ctx = ctx                    # 兼容旧字段
+                    self._ctx = ctx                        # 兼容旧字段
                 return ctx
-            except Exception:
-                self._ctxs.pop(profile, None)          # 已失效，丢弃重建
+            self._ctxs.pop(profile, None)   # 已失效，丢弃重建（v1.2.1：能探出死了）
+            if self._ctx is ctx:
+                self._ctx = None
         ctx, channel = self._launch_persistent(headless=False, profile_dir=profile)
         if ctx is None:
             self._log("✗ 无法启动浏览器：请确认本机已安装 Microsoft Edge 或 Chrome（Windows 自带 Edge）")
@@ -340,7 +355,21 @@ class Engine:
         ctx = self._ensure_ctx(config.PROFILE_DIR)
         if ctx is None:
             return None
-        page = ctx.new_page()
+        try:
+            page = ctx.new_page()
+        except Exception:
+            # v1.2.1：探活刚通过浏览器又被关（秒关竞态）→ 丢弃重建一次再试
+            self._ctxs.pop(config.PROFILE_DIR, None)
+            if self._ctx is ctx:
+                self._ctx = None
+            ctx = self._ensure_ctx(config.PROFILE_DIR)
+            if ctx is None:
+                return None
+            try:
+                page = ctx.new_page()
+            except Exception as e:
+                self._log(f"✗ 创建页面失败：{type(e).__name__}: {e}")
+                return None
         self._pages[pk] = page
         return page
 
@@ -398,12 +427,18 @@ class Engine:
         try:
             page.goto(plat.login_url, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
-            self._log(f"✗ {plat.name} 登录页打开失败：{type(e).__name__}")
+            self._log(f"✗ {plat.name} 登录页打开失败：{type(e).__name__}: {e}")  # v1.2.1：带具体原因
             return
         self._log(f"🔑 已打开 {plat.name} 登录页，请在弹出的浏览器窗口中扫码/登录…")
         deadline = time.time() + config.LOGIN_TIMEOUT
         while time.time() < deadline and not self._stop:
-            page.wait_for_timeout(2000)
+            try:
+                page.wait_for_timeout(2000)
+            except Exception:
+                # v1.2.1：等待期间浏览器被手动关闭——中止等待，不当作程序错误刷屏
+                self._log(f"ℹ 浏览器窗口已被关闭，{plat.name} 登录等待中止")
+                self._status(key, None)
+                return
             try:
                 if plat.logged_in(ctx):
                     self._log(f"🎉 {plat.name} 登录成功！状态已保存，下次无需重复登录")
@@ -429,11 +464,12 @@ class Engine:
             temp = None
             try:
                 if exist is not None:
-                    try:
-                        _ = exist.pages                  # 探活
+                    if self._ctx_alive(exist):           # 真实探活（v1.2.1）
                         ctx = exist
-                    except Exception:
-                        self._ctxs.pop(profile, None)
+                    else:
+                        self._ctxs.pop(profile, None)    # 死上下文出池（能探出死了）
+                        if self._ctx is exist:
+                            self._ctx = None
                         ctx = None
                 else:
                     ctx = None
