@@ -29,7 +29,7 @@ selftest.py —— 自动化自测（蜘蛛丝社区版）
   富文本引擎：CF_HTML剪贴板往返 / docx、md转换 / 图片提取
   无头浏览器启动 + 模拟发布页全链路（填标题/输正文/选文件/点发布）
   富文本真实粘贴 + 样式保留 / 剪贴板图片能力
-  平台注册表完整性（6平台） / Qt 主题 / 字数红线 / 引擎内核回退 / 自动检查更新（不联网） / 版权区校验
+  平台注册表完整性（6平台） / Qt 主题 / 字数红线 / 引擎内核回退 / 引擎看门狗 / 任务优先级 / 自动检查更新（不联网） / 版权区校验
 
 【结果输出】
   同时打印到控制台 + 写入 %LOCALAPPDATA%\\SpiderSilk\\selftest.log
@@ -837,6 +837,22 @@ def _run_selftest_inner() -> int:
         _out(f"[自测][失败] 引擎内核断言失败：{e}")
         return 1
 
+    _out("[自测] 引擎看门狗（探测解僵）…")
+    try:
+        test_probe_dog()
+        _out("[自测] ✓ 超时按 profile 杀进程解僵 / 正常调用零误杀 通过")
+    except AssertionError as e:
+        _out(f"[自测][失败] 引擎看门狗断言失败：{e}")
+        return 1
+
+    _out("[自测] 引擎任务优先级（登录不排队）…")
+    try:
+        test_task_priority()
+        _out("[自测] ✓ 前台登录优先于后台体检 / 退出哨兵最先 / 空闲才做后台 通过")
+    except AssertionError as e:
+        _out(f"[自测][失败] 任务优先级断言失败：{e}")
+        return 1
+
     _out("[自测] 字数红线报告…")
     try:
         test_title_limits()
@@ -901,6 +917,11 @@ def test_updater():
     assert updater.should_check({"update_checked_on": "2026-12-06"},
                                 "2026-12-07") is True
 
+    # UA 必须纯 ASCII（v1.2.2 回归锚点）：HTTP 头按 latin-1 编码，中文 UA
+    # 会让 urllib 抛编码错误被静默吞掉——v1.2.0/v1.2.1 的更新检查就这样全线失灵
+    ua = updater._user_agent()
+    assert ua.isascii() and "/" in ua and ua.strip() == ua, f"UA 非法：{ua!r}"
+
     # 断网/超时必须静默：urlopen 换成必抛异常，check() 仍返回 None
     orig = updater.urllib.request.urlopen
     try:
@@ -910,6 +931,47 @@ def test_updater():
         assert updater.check() is None
     finally:
         updater.urllib.request.urlopen = orig
+    return True
+
+
+def test_probe_dog():
+    """引擎看门狗（v1.2.2，纯逻辑：不联网不碰真浏览器）：
+    探测超时必须按 profile 杀进程解僵（杀进程函数打桩记录）；
+    正常完成的调用绝不能误杀。"""
+    import time as _t
+    import engine
+    fired = []
+    orig = engine.Engine._kill_profile_browsers
+    engine.Engine._kill_profile_browsers = staticmethod(
+        lambda profile: fired.append(profile))
+    try:
+        r = engine.Engine._dog_call(
+            lambda: (_t.sleep(0.1), 42)[1], "X:/fake-profile", timeout=0.02)
+        assert r == 42, "超时解僵丢了被调用的返回值"
+        assert len(fired) == 1, "超时未触发解僵（看门狗没叫）"
+        engine.Engine._dog_call(lambda: "ok", "Y:/fake-profile", timeout=5)
+        assert len(fired) == 1, "正常完成的调用被误杀（看门狗漏关闸）"
+    finally:
+        engine.Engine._kill_profile_browsers = orig
+    return True
+
+
+def test_task_priority():
+    """任务优先级（v1.2.2，纯逻辑不碰浏览器）：
+    启动体检排队在前时，用户点登录必须先出队（12-09 现场
+    "点登录没反应"的排序层根因）；前台空才做后台；退出哨兵最先。"""
+    import engine
+    e = engine.Engine()
+    e._q_bg.put({"type": "check_all"})        # 先到的后台（如启动体检）
+    e._q_fg.put({"type": "login", "key": "wechat"})
+    job1 = e._next_job()
+    assert job1 and job1["type"] == "login", "启动体检挡住了登录（优先级失效）"
+    job2 = e._next_job()
+    assert job2 and job2["type"] == "check_all", "后台任务没有被消费"
+    e._q_fg.put(None)                          # 退出哨兵
+    assert e._next_job() is None, "退出哨兵未被优先处理"
+    e._stop = True                             # 关停后不再取任务
+    assert e._next_job() is None
     return True
 
 

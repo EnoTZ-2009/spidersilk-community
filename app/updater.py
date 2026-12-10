@@ -20,7 +20,9 @@ __copyright__ = "Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · SSCM-9F3A-C4E8-7B21
   · 绝不自动下载、绝不替换任何文件——只提示 + 给发布页链接。
   · 开关关闭时调用方直接 return，一个字节都不发。
   · 任何网络失败都静默返回 None，不弹窗、不报错、不重试。
-  · 不上传任何本机信息：请求里只有程序名/版本号（User-Agent）。
+  · 不上传任何本机信息：请求里只有程序名/版本号（User-Agent，必须
+    ASCII——HTTP 头按 latin-1 编码，带中文会让 urllib 当场抛编码错误，
+    更新检查静默全线失效；v1.2.0/v1.2.1 就栽在这，线上没成功请求过一次）。
 
 【为什么 tag 要剥前缀】
   Release 的 tag 是大写 V（V1.2.0），而 APP_VERSION 是 1.2.0（无前缀）。
@@ -80,11 +82,19 @@ def is_newer(tag: str, current: str = "") -> bool:
     return lat > cur
 
 
+def _user_agent():
+    """请求 User-Agent（必须 ASCII，v1.2.2 修复）：
+    v1.2.0/v1.2.1 用中文 APP_NAME 拼 UA，urllib 按 latin-1 编码 HTTP 头
+    当场抛 UnicodeEncodeError 且被静默吞掉——自动检查更新在所有用户
+    机器上从未成功过。品牌名用 ASCII 转写，只保留版本号。"""
+    return f"SpiderSilk-Community/{config.APP_VERSION}"
+
+
 def fetch_latest(timeout: int = TIMEOUT):
     """取 GitHub 最新正式版：{'tag', 'url'}；超时/断网/格式不对一律 None。"""
     req = urllib.request.Request(API_URL, headers={
         "Accept": "application/vnd.github+json",
-        "User-Agent": f"{config.APP_NAME}/{config.APP_VERSION}",
+        "User-Agent": _user_agent(),
     })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

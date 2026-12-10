@@ -24,6 +24,7 @@ __copyright__ = "Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · SSCM-9F3A-C4E8-7B21
   · APP_NAME / APP_VERSION   → 程序显示名和版本号
   · DEFAULT_INTERVAL         → 平台间等待秒数（默认8秒，怕风控可加大）
   · LOGIN_TIMEOUT            → 登录扫码等待时间（秒）
+  · PROBE_DOG_TIMEOUT        → 探测看门狗超时（秒）；浏览器僵死解僵用
 
 【数据目录说明】
   所有用户数据都存在 C:\\Users\用户名\\AppData\\Local\\SpiderSilk\
@@ -40,7 +41,7 @@ import sys
 
 APP_NAME = "蜘蛛丝社区版"       # 品牌名：蜘蛛一根丝，织网达全网（开源免费版）
 APP_TAGLINE = "自媒体多平台一键分发"
-APP_VERSION = "1.2.1"            # 社区版 v1.2.1：修复浏览器窗口被关闭后引擎不重建导致的登录/体检/发布连环失败（与闭源完整版版本线独立）
+APP_VERSION = "1.2.2"            # 社区版 v1.2.2：①修自动更新 UA 编码错误（此前更新检查线上从未成功）②体检/登录探测加看门狗（浏览器僵死不再堵死队列）；v1.2.1 引擎自愈修复见历史（与闭源完整版版本线独立）
 
 # ── 版权与溯源（防套作三件套之一：作者/许可/指纹都在这里集中定义）──
 # 署名与仓库地址已替换为真实 GitHub ID（指纹串勿动：那是版权溯源证据）
@@ -89,6 +90,7 @@ DEFAULT_INTERVAL = 8
 
 # 登录轮询超时（秒）——用户扫码最多等多久
 LOGIN_TIMEOUT = 180
+PROBE_DOG_TIMEOUT = 25           # 体检/登录探测看门狗（秒）：探测调用卡死超过该时长→杀该 profile 浏览器解僵，防单线程队列被僵死浏览器挂死（v1.2.2）
 
 # ── 内核切换（Playwright → Patchright 反检测内核）──
 # "playwright" = 默认内核（稳定）；"patchright" = 反检测分支（降低自动化特征）

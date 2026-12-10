@@ -342,42 +342,6 @@ class Flow:
 
         self.log("  ⚠ 富文本粘贴未能生效（当前环境剪贴板受限），回退纯文本排版")
         return False
-        if not richtext.set_clipboard_html(html):
-            self.log("  ⚠ 富文本写入剪贴板失败，回退纯文本")
-            return False
-        try:
-            loc.click()
-        except Exception:
-            try:
-                loc.click(position={"x": 30, "y": 30})
-            except Exception:
-                return False
-        try:
-            self.page.keyboard.press("Control+a")
-            self.page.keyboard.press("Delete")
-        except Exception:
-            pass
-        try:
-            self.page.keyboard.press("Control+v")
-        except Exception:
-            return False
-        # 等粘贴与编辑器内部图片上传
-        self.page.wait_for_timeout(2500)
-        try:
-            n_img = len(richtext.extract_image_srcs(html))
-        except Exception:
-            n_img = 0
-        if n_img:
-            self.page.wait_for_timeout(min(n_img * 900, 6000))
-        try:
-            txt = (loc.inner_text() or "").strip()
-        except Exception:
-            txt = ""
-        if txt:
-            self.log(f"  ✓ 富文本已粘贴（{richtext.describe(html)}，样式按平台兼容性适配）")
-            return True
-        self.log("  ⚠ 粘贴结果为空，回退纯文本输入")
-        return False
 
     def publish_click(self, sels, desc="发布"):
         """全自动模式：尝试点击发布按钮"""

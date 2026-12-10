@@ -44,6 +44,12 @@ __copyright__ = "Copyright (C) 2026 EnoTZ-2009 · GPL-3.0 · SSCM-9F3A-C4E8-7B21
 【残留进程清理】
   kill_stale_browsers()：只杀命令行带本工具 profile 路径的浏览器进程
   和 playwright 驱动进程，不碰用户日常浏览器。
+
+【探测看门狗（v1.2.2）】
+  _kill_profile_browsers(dir)：定向只杀某个 profile 的浏览器；
+  _dog_call(func, profile)：带看门狗的探测调用——浏览器僵死挂住调用时，
+  按超时杀该 profile 浏览器管道解僵。覆盖：体检探活/登录探测/close、
+  登录等待循环、发布前登录探测、热点整轮抓取（修“僵死→队列全堵”）。
 """
 import datetime
 import json
@@ -92,7 +98,13 @@ def kill_stale_browsers():
 
 class Engine:
     def __init__(self):
-        self._q = queue.Queue()
+        # v1.2.2：双队列优先级——前台（登录/发布/退出）永远先于后台（体检/热点）。
+        # 背景：启动静默体检要逐个探测 6 平台（20~60 秒），期间用户点「登录」
+        # 会全部排队"没反应"（12-09 现场投诉）；前台优先后，登录即刻执行，
+        # 体检延后到空闲时段（且能直接复用登录刚拉起的可见浏览器，更快）。
+        self._q_fg = queue.Queue()    # 前台：login / publish / 退出哨兵
+        self._q_bg = queue.Queue()    # 后台：check_all / hotspots
+        self._q = self._q_fg         # 兼容旧名（指向前台队列）
         self._thread = None
         self._pw = None
         self._ctx = None               # 可见浏览器上下文（登录/发布期间存在）
@@ -115,23 +127,24 @@ class Engine:
         self._thread.start()
 
     def request_login(self, key):
-        """打开某平台登录页"""
-        self._q.put({"type": "login", "key": key})
+        """打开某平台登录页（前台任务：优先于后台体检/热点）"""
+        self._q_fg.put({"type": "login", "key": key})
 
     def request_check_all(self):
-        self._q.put({"type": "check_all"})
+        """静默体检（后台任务：空闲时段才执行，不挡登录/发布）"""
+        self._q_bg.put({"type": "check_all"})
 
     def request_publish(self, keys, content, mode, interval):
-        """投递发布任务"""
-        self._q.put({"type": "publish", "keys": keys, "content": content,
-                     "mode": mode, "interval": interval})
+        """投递发布任务（前台任务）"""
+        self._q_fg.put({"type": "publish", "keys": keys, "content": content,
+                      "mode": mode, "interval": interval})
 
     def request_quit(self):
-        self._q.put(None)
+        self._q_fg.put(None)
 
     def request_hotspots(self):
-        """请求抓取各平台热榜（耗时操作，引擎线程执行）"""
-        self._q.put({"type": "hotspots"})
+        """请求抓取各平台热榜（后台任务，空闲时段执行）"""
+        self._q_bg.put({"type": "hotspots"})
 
     # ---------------- 日志/状态回调 ----------------
 
@@ -206,7 +219,7 @@ class Engine:
             with sync_playwright() as pw:
                 self._pw = pw
                 while True:
-                    job = self._q.get()
+                    job = self._next_job()
                     if job is None:
                         break
                     try:
@@ -216,6 +229,21 @@ class Engine:
                 self._close_ctx()
         except Exception as e:
             self._log(f"[严重] 浏览器引擎异常退出：{type(e).__name__}: {e}")
+
+    def _next_job(self):
+        """v1.2.2：带优先级的任务获取（前台登录/发布/退出 > 后台体检/热点）。
+        两队列都空时以 0.25s 周期轮询（等待前台，兼顾后台不饿死）；
+        stop_now() 置位 _stop 后立即退出返回 None。"""
+        while not self._stop:
+            try:
+                return self._q_fg.get(timeout=0.25)   # ① 前台优先
+            except queue.Empty:
+                pass
+            try:
+                return self._q_bg.get_nowait()         # ② 空闲才做后台
+            except queue.Empty:
+                continue                               # ③ 都空：回①再等
+        return None
 
     def _dispatch(self, job):
         t = job.get("type")
@@ -285,6 +313,58 @@ class Engine:
                 last_err = e
         return None, last_err
 
+    # ---------------- 探测看门狗（v1.2.2：解僵） ----------------
+
+    @staticmethod
+    def _kill_profile_browsers(profile_dir):
+        """定向杀掉命令行带 profile_dir 的浏览器进程（只影响本工具 profile）。
+        供看门狗解僵用：浏览器进程活着但管道僵死时，杀掉进程能让挂住的
+        Playwright 同步调用立刻抛错返回（sync API 不能跨线程干预，
+        杀进程是唯一干净解法）。返回杀掉的 pid 列表。"""
+        killed = []
+        try:
+            import psutil
+        except Exception:
+            return killed
+        marker = (profile_dir or "").lower()
+        if not marker:
+            return killed
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                args = proc.info.get("cmdline") or []
+                joined = " ".join(a for a in args if isinstance(a, str)).lower()
+                if marker in joined:
+                    proc.kill()
+                    killed.append(proc.pid)
+            except Exception:
+                continue
+        if killed:
+            time.sleep(1.0)    # v1.2.2：给 profile 目录锁释放留一拍（Terminate 后句柄关闭需要一点时间）
+        return killed
+
+    @staticmethod
+    def _dog_call(func, profile, timeout=None):
+        """带看门狗的探测调用（v1.2.2）。
+        场景：体检/登录前探测（ctx.cookies() 等）遇到浏览器进程活着但
+        管道僵死 → 同步调用永远挂住 → 单线程引擎的整条任务队列堵塞
+        （v1.2.1 发布当天现场：启动体检的无头 Edge 僵死，登录全无响应）。
+        方案：看门狗线程 timeout 秒后仍未返回 → 杀该 profile 的浏览器，
+        管道断裂让挂住的调用抛错解围；正常完成的调用零扰动。"""
+        if timeout is None:
+            timeout = config.PROBE_DOG_TIMEOUT
+        done = threading.Event()
+
+        def _bark():
+            if not done.wait(timeout):
+                Engine._kill_profile_browsers(profile)
+
+        threading.Thread(target=_bark, daemon=True,
+                         name="probe-dog").start()
+        try:
+            return func()
+        finally:
+            done.set()
+
     @staticmethod
     def _ctx_alive(ctx) -> bool:
         """上下文真实探活（v1.2.1 新增）。
@@ -307,7 +387,9 @@ class Engine:
         profile = acc_profile or config.PROFILE_DIR
         ctx = self._ctxs.get(profile)
         if ctx is not None:
-            if self._ctx_alive(ctx):                       # 真实探活（v1.2.1）
+            # v1.2.2：探活上狗——浏览器僵死（进程活/管道死）时 cookies() 永挂，
+            # 看门狗超时杀进程解僵，_ctx_alive 捕获管道断裂判死 → 出池重建
+            if self._dog_call(lambda: self._ctx_alive(ctx), profile):
                 if profile == config.PROFILE_DIR:
                     self._ctx = ctx                        # 兼容旧字段
                 return ctx
@@ -327,16 +409,19 @@ class Engine:
         return ctx
 
     def _close_ctx(self):
-        """关闭全部浏览器上下文（v2.1：多账号池 + 兼容旧主账号字段）"""
+        """关闭全部浏览器上下文（v2.1：多账号池 + 兼容旧主账号字段）。
+        v1.2.2：close 上狗——僵死上下文的 close() 会永挂（无超时上限），
+        看门狗超时杀进程解围，退出不被僵尸拖死。"""
         if self._ctx is not None:                       # 兼容：旧字段指向的也在池里
+            c = self._ctx
             try:
-                self._ctx.close()
+                self._dog_call(lambda: c.close(), config.PROFILE_DIR)
             except Exception:
                 pass
             self._ctx = None
-        for ctx in self._ctxs.values():
+        for profile, ctx in list(self._ctxs.items()):
             try:
-                ctx.close()
+                self._dog_call(lambda c=ctx: c.close(), profile)
             except Exception:
                 pass
         self._ctxs = {}
@@ -382,8 +467,14 @@ class Engine:
         if self._stop:
             return
         self._log("📡 正在抓取各平台热榜…（约5~20秒）")
-        data = hotspot.fetch_all(pw=self._pw)
-        n = sum(len(v) for v in (data.get("items") or {}).values())
+        # v1.2.2：整轮抓取上狗（知乎无头浏览器僵死会永挂；正常全程≤60s，给 90s）
+        data = self._dog_call(
+            lambda: hotspot.fetch_all(pw=self._pw),
+            config.PROFILE_DIR, timeout=90)
+        try:
+            n = sum(len(v) for v in (data.get("items") or {}).values())
+        except Exception:
+            data, n = {"items": {}, "ok": [], "errors": {}}, 0
         if n:
             self._log("📡 热榜已抓取：" + str(n) + " 条（来源 "
                       + "、".join(hotspot.SOURCE_NAMES.get(k, k)
@@ -407,7 +498,7 @@ class Engine:
         if ctx is None:
             return
         try:
-            if plat.logged_in(ctx):
+            if self._dog_call(lambda: plat.logged_in(ctx), config.PROFILE_DIR):
                 self._log(f"✓ {plat.name} 已是登录状态")
                 self._status(key, True)
                 self._record_one(key, True)
@@ -433,14 +524,17 @@ class Engine:
         deadline = time.time() + config.LOGIN_TIMEOUT
         while time.time() < deadline and not self._stop:
             try:
-                page.wait_for_timeout(2000)
+                # v1.2.2：单次等待上狗（正常 2 秒内完成；僵死超 25s 杀进程解僵）
+                self._dog_call(lambda: page.wait_for_timeout(2000),
+                               config.PROFILE_DIR)
             except Exception:
                 # v1.2.1：等待期间浏览器被手动关闭——中止等待，不当作程序错误刷屏
+                # （v1.2.2 看门狗解僵杀进程后同样落到这里：管道断→异常→优雅中止）
                 self._log(f"ℹ 浏览器窗口已被关闭，{plat.name} 登录等待中止")
                 self._status(key, None)
                 return
             try:
-                if plat.logged_in(ctx):
+                if self._dog_call(lambda: plat.logged_in(ctx), config.PROFILE_DIR):
                     self._log(f"🎉 {plat.name} 登录成功！状态已保存，下次无需重复登录")
                     self._status(key, True)
                     self._record_one(key, True)
@@ -453,10 +547,14 @@ class Engine:
     # ---------------- 任务：全平台体检 ----------------
 
     def _do_check_all(self):
-        """静默体检：各平台各起一次无头浏览器读 Cookie，读完即关。"""
+        """静默体检：各平台各起一次无头浏览器读 Cookie，读完即关。
+        v1.2.2：探测/关闭调用全部上探测看门狗——浏览器僵死时按超时
+        杀掉解僵，不再把单线程队列挂死在第一个平台上。"""
         states = {}
         t0 = time.time()
         for key in ORDER:
+            if self._stop:                       # v1.2.2：关停不等体检跑完
+                break
             plat = PLATFORMS[key]
             profile = config.PROFILE_DIR
             # 已在池里的可见上下文直接用（免得把用户正开着的浏览器关掉）
@@ -464,7 +562,7 @@ class Engine:
             temp = None
             try:
                 if exist is not None:
-                    if self._ctx_alive(exist):           # 真实探活（v1.2.1）
+                    if self._dog_call(lambda: self._ctx_alive(exist), profile):   # 探活上狗（v1.2.2）
                         ctx = exist
                     else:
                         self._ctxs.pop(profile, None)    # 死上下文出池（能探出死了）
@@ -481,13 +579,13 @@ class Engine:
                                      "email_enabled": mailer.is_ready(), "error": True})
                         return
                     ctx = temp
-                ok = bool(plat.logged_in(ctx))
+                ok = bool(self._dog_call(lambda: plat.logged_in(ctx), profile))
             except Exception:
                 ok = False
             finally:
                 if temp is not None:                       # 无头临时浏览器读完即关
-                    try:
-                        temp.close()
+                    try:                                   # v1.2.2：close 同样上狗，僵死可解
+                        self._dog_call(lambda: temp.close(), profile)
                     except Exception:
                         pass
             states[key] = ok
@@ -670,7 +768,9 @@ class Engine:
                 self._progress(idx + 1, len(keys))
                 continue
             try:
-                logged = plat.logged_in(ctx)
+                # v1.2.2：发布前登录探测上狗（cookies() 无超时，僵死会堵死发布队列）
+                logged = self._dog_call(lambda: plat.logged_in(ctx),
+                                        config.PROFILE_DIR)
             except Exception:
                 logged = False
             if not logged:
